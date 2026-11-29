@@ -19,7 +19,7 @@ metadata:
   name: $name
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: 360
+  activeDeadlineSeconds: 720
   ttlSecondsAfterFinished: 600
   template:
     spec:
@@ -29,7 +29,7 @@ spec:
           image: $image
           imagePullPolicy: Never
           command: ["/worker.test"]
-          args: ["-test.v", "-test.run=^TestRealKafkaDeliveryRecovery$", "-test.timeout=5m"]
+          args: ["-test.v", "-test.run=^TestRealKafka(DeliveryRecovery|WorkerRebalance|WorkerSIGKILL)$", "-test.timeout=11m"]
           env:
             - name: STREAMS_REAL_KAFKA_BROKERS
               value: "$bootstrap"
@@ -45,7 +45,7 @@ spec:
 YAML
 
 status=1
-for _ in $(seq 1 120); do
+for _ in $(seq 1 240); do
   state=$(kubectl -n "$KAFKA_NAMESPACE" get job "$name" -o json)
   if jq -e '(.status.succeeded // 0) >= 1' <<<"$state" >/dev/null; then
     status=0

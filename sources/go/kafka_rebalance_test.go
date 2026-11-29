@@ -20,10 +20,10 @@ import (
 )
 
 type rebalanceFixture struct {
-	ctx     context.Context
-	broker  *kfake.Cluster
-	sender  *kgo.Client
-	config  config
+	ctx    context.Context
+	broker *kfake.Cluster // nil when using an isolated real broker
+	sender *kgo.Client
+	config config
 }
 
 func newRebalanceFixture(t *testing.T, bootstrapOffsets bool) *rebalanceFixture {
@@ -90,6 +90,9 @@ func (f *rebalanceFixture) send(t *testing.T, partition int32, id string) {
 
 func (f *rebalanceFixture) members(t *testing.T, n int) *kfake.GroupInfo {
 	t.Helper()
+	if f.broker == nil {
+		return f.realMembers(t, n)
+	}
 	info, err := f.broker.WaitGroupInfo(f.ctx, f.config.group, func(info *kfake.GroupInfo) bool {
 		return info != nil && info.State == "Stable" && len(info.Members) == n && info.NumAssigned() == 2
 	})
@@ -101,6 +104,10 @@ func (f *rebalanceFixture) members(t *testing.T, n int) *kfake.GroupInfo {
 
 func (f *rebalanceFixture) offsets(t *testing.T, p0, p1 int64) {
 	t.Helper()
+	if f.broker == nil {
+		f.realOffsets(t, p0, p1)
+		return
+	}
 	info, err := f.broker.WaitGroupInfo(f.ctx, f.config.group, func(info *kfake.GroupInfo) bool {
 		return info != nil && info.Commits[f.config.inputTopic][0].Offset == p0 &&
 			info.Commits[f.config.inputTopic][1].Offset == p1
@@ -169,7 +176,7 @@ func (f *rebalanceFixture) start(t *testing.T, beforeQuery func(context.Context)
 
 func (f *rebalanceFixture) expectOutput(t *testing.T, want map[string]int) {
 	t.Helper()
-	reader, err := kgo.NewClient(kgo.SeedBrokers(f.broker.ListenAddrs()...), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
+	reader, err := kgo.NewClient(kgo.SeedBrokers(f.config.inputHost), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
 		f.config.outputTopic: {0: kgo.NewOffset().AtStart()},
 	}))
 	if err != nil {
@@ -223,9 +230,14 @@ func (f *rebalanceFixture) expectOutput(t *testing.T, want map[string]int) {
 // old owner's retained partition: a stale offset map would rewind the
 // transferred partition at that point.
 func TestKafkaRebalanceDoesNotRewindOffsets(t *testing.T) {
-	f := newRebalanceFixture(t, true)
+	testKafkaRebalanceDoesNotRewindOffsets(t, newRebalanceFixture(t, true))
+}
+
+func testKafkaRebalanceDoesNotRewindOffsets(t *testing.T, f *rebalanceFixture) {
+	t.Helper()
 	a := f.start(t, nil)
 	first := f.members(t, 1).Members[0].MemberID
+	f.offsets(t, 1, 1)
 	f.send(t, 0, "initial-0")
 	f.send(t, 1, "initial-1")
 	f.offsets(t, 2, 2)
@@ -340,6 +352,7 @@ func TestKafkaFirstBatchRecoveryWithoutPriorCommit(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	fetching := make(chan struct{})
 	f.broker.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+		f.broker.DropControl()
 		close(fetching)
 		return nil, nil, false
 	})
