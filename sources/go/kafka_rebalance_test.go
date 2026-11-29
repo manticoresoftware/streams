@@ -26,7 +26,7 @@ type rebalanceFixture struct {
 	config  config
 }
 
-func newRebalanceFixture(t *testing.T) *rebalanceFixture {
+func newRebalanceFixture(t *testing.T, bootstrapOffsets bool) *rebalanceFixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	t.Cleanup(cancel)
@@ -53,6 +53,9 @@ func newRebalanceFixture(t *testing.T) *rebalanceFixture {
 	// worker, whose configured reset policy is AtEnd for a new group.
 	f.send(t, 0, "checkpoint-0")
 	f.send(t, 1, "checkpoint-1")
+	if !bootstrapOffsets {
+		return f
+	}
 	bootstrap, err := kgo.NewClient(
 		kgo.SeedBrokers(broker.ListenAddrs()...), kgo.ConsumeTopics(c.inputTopic),
 		kgo.ConsumerGroup(c.group), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
@@ -220,7 +223,7 @@ func (f *rebalanceFixture) expectOutput(t *testing.T, want map[string]int) {
 // old owner's retained partition: a stale offset map would rewind the
 // transferred partition at that point.
 func TestKafkaRebalanceDoesNotRewindOffsets(t *testing.T) {
-	f := newRebalanceFixture(t)
+	f := newRebalanceFixture(t, true)
 	a := f.start(t, nil)
 	first := f.members(t, 1).Members[0].MemberID
 	f.send(t, 0, "initial-0")
@@ -271,7 +274,7 @@ func TestKafkaRebalanceDoesNotRewindOffsets(t *testing.T) {
 // request is in flight. Its replacement processes the replay and advances
 // the offset beyond the old batch before that batch is allowed to complete.
 func TestKafkaLostMembershipRejectsStaleCommit(t *testing.T) {
-	f := newRebalanceFixture(t)
+	f := newRebalanceFixture(t, true)
 	entered, release := make(chan struct{}), make(chan struct{})
 	a := f.start(t, func(ctx context.Context) {
 		close(entered)
@@ -328,4 +331,41 @@ func TestKafkaLostMembershipRejectsStaleCommit(t *testing.T) {
 	// Output from A may already be acknowledged before Kafka rejects the
 	// commit. Replay is at-least-once; the one duplicate is intentional.
 	f.expectOutput(t, map[string]int{"held": 2, "newer": 1})
+}
+
+// A new group intentionally skips old backlog, but must not skip records
+// arriving after its initial position when the first batch fails.
+func TestKafkaFirstBatchRecoveryWithoutPriorCommit(t *testing.T) {
+	f := newRebalanceFixture(t, false)
+	entered := make(chan struct{}, 1)
+	fetching := make(chan struct{})
+	f.broker.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+		close(fetching)
+		return nil, nil, false
+	})
+	a := f.start(t, func(ctx context.Context) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+	})
+	select {
+	case <-fetching:
+	case <-f.ctx.Done():
+		t.Fatal("new group never started fetching")
+	}
+	f.send(t, 0, "first")
+	select {
+	case <-entered:
+	case <-f.ctx.Done():
+		t.Fatal("first batch never entered PQ")
+	}
+	f.send(t, 1, "while-first-pending")
+	a.stop(t)
+
+	b := f.start(t, nil)
+	f.offsets(t, 2, 2)
+	b.stop(t)
+	f.expectOutput(t, map[string]int{"first": 1, "while-first-pending": 1})
 }

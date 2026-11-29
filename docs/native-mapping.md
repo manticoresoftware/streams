@@ -20,3 +20,10 @@ To check a deployed configuration without reading Kafka or Manticore:
 The command prints only static support and rule/path **indices**, never
 mapping expressions or document contents. It cannot prove runtime parity.
 On staging, monitor worker crashes/restarts, readiness and increasing Kafka lag.
+
+For a partition without a saved group offset, the worker selects the current
+end (the legacy default) and commits that exact starting position before
+fetching records. Subsequent processing starts at that checkpoint. Existing
+committed offsets are not changed by initialization. A failed initialization
+cannot start consumption of that assignment. Readiness waits for successful
+offset initialization as well as PQ readiness.

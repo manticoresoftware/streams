@@ -58,6 +58,101 @@ func (a *partitions) endOffsetsRequest() *kmsg.ListOffsetsRequest {
 	return req
 }
 
+// Preserve the legacy "start at end" policy, but make the chosen starting
+// position durable before fetching any records. Otherwise a restart before
+// the first processed batch commits would select a newer end and skip input.
+func checkpointInitialOffsets(ctx context.Context, consumer *kgo.Client, offsets map[string]map[int32]kgo.Offset) error {
+	req := kmsg.NewPtrListOffsetsRequest()
+	missing := make(map[string]map[int32]kgo.EpochOffset)
+	for topic, ps := range offsets {
+		t := kmsg.NewListOffsetsRequestTopic()
+		t.Topic = topic
+		for partition, offset := range ps {
+			if offset.EpochOffset().Offset != -1 {
+				continue // existing committed offsets are never overwritten
+			}
+			p := kmsg.NewListOffsetsRequestTopicPartition()
+			p.Partition, p.Timestamp = partition, -1
+			t.Partitions = append(t.Partitions, p)
+			if missing[topic] == nil {
+				missing[topic] = make(map[int32]kgo.EpochOffset)
+			}
+			missing[topic][partition] = kgo.EpochOffset{Epoch: -1, Offset: -1}
+		}
+		if len(t.Partitions) > 0 {
+			req.Topics = append(req.Topics, t)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	end, err := req.RequestWith(ctx, consumer)
+	if err != nil {
+		return fmt.Errorf("list initial Kafka offsets: %w", err)
+	}
+	for _, t := range end.Topics {
+		for _, p := range t.Partitions {
+			if _, ok := missing[t.Topic][p.Partition]; !ok {
+				continue
+			}
+			if err := kerr.ErrorForCode(p.ErrorCode); err != nil {
+				return fmt.Errorf("list initial offset %s/%d: %w", t.Topic, p.Partition, err)
+			}
+			missing[t.Topic][p.Partition] = kgo.EpochOffset{Epoch: -1, Offset: p.Offset}
+		}
+	}
+	want := 0
+	for topic, ps := range missing {
+		for partition, offset := range ps {
+			if offset.Offset < 0 {
+				return fmt.Errorf("missing initial offset for %s/%d", topic, partition)
+			}
+			want++
+		}
+	}
+
+	// This callback runs inside the current group session, before fetches
+	// begin. Fence the commit with that member/generation, and don't consume
+	// until the coordinator has acknowledged every requested checkpoint.
+	member, generation := consumer.GroupMetadata()
+	ctx = kgo.PreCommitFnContext(ctx, func(req *kmsg.OffsetCommitRequest) error {
+		if req.MemberID != member || req.Generation != generation {
+			return errors.New("group changed before initial offset commit")
+		}
+		return ctx.Err()
+	})
+	var commitErr error
+	consumer.CommitOffsetsSync(ctx, missing, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
+		if err != nil {
+			commitErr = err
+			return
+		}
+		got := 0
+		for _, t := range resp.Topics {
+			for _, p := range t.Partitions {
+				if err := kerr.ErrorForCode(p.ErrorCode); err != nil {
+					commitErr = err
+					return
+				}
+				got++
+			}
+		}
+		if got != want {
+			commitErr = fmt.Errorf("initial offset commit acknowledged %d/%d partitions", got, want)
+		}
+	})
+	if commitErr != nil {
+		return fmt.Errorf("commit initial Kafka offsets: %w", commitErr)
+	}
+	// Use the very same offsets, not another AtEnd lookup after the commit.
+	for topic, ps := range missing {
+		for partition, offset := range ps {
+			offsets[topic][partition] = kgo.NewOffset().At(offset.Offset)
+		}
+	}
+	return ctx.Err()
+}
+
 func consumerLag(ctx context.Context, consumer *kgo.Client, owned *partitions) (lag, offset int64, err error) {
 	req := owned.endOffsetsRequest()
 	if len(req.Topics) == 0 {
@@ -159,25 +254,42 @@ func runWorker(ctx context.Context, c config, m *metrics) error {
 		owned.replace(nil)
 		m.assigned(false)
 	}
+	// The callback may run on a client goroutine. Publish the constructed
+	// client before allowing it to initialize offsets.
+	var consumer *kgo.Client
+	consumerReady := make(chan struct{})
 	groupOpts := []kgo.Opt{kgo.SeedBrokers(kafkaNames(c.inputHost)...),
 		kgo.ConsumeTopics(topics...), kgo.ConsumerGroup(c.group),
 		kgo.Balancers(kgo.RangeBalancer()), kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
 		kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(), kgo.RebalanceTimeout(5 * time.Minute),
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, p map[string][]int32) {
 			owned.replace(p)
-			for _, ids := range p {
-				if len(ids) > 0 {
+			m.assigned(false)
+		}),
+		kgo.AdjustFetchOffsetsFn(func(session context.Context, offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
+			select {
+			case <-consumerReady:
+			case <-session.Done():
+				return nil, session.Err()
+			}
+			if err := checkpointInitialOffsets(session, consumer, offsets); err != nil {
+				log.Printf("Kafka initial offsets: %v", err)
+				return nil, err
+			}
+			for _, ps := range offsets {
+				if len(ps) > 0 {
 					m.assigned(true)
-					return
+					break
 				}
 			}
-			m.assigned(false)
+			return offsets, nil
 		}), kgo.OnPartitionsRevoked(revoked), kgo.OnPartitionsLost(revoked),
 	}
-	consumer, err := kgo.NewClient(append(groupOpts, kafkaFetchOptions(c)...)...)
+	consumer, err = kgo.NewClient(append(groupOpts, kafkaFetchOptions(c)...)...)
 	if err != nil {
 		return err
 	}
+	close(consumerReady)
 	defer consumer.CloseAllowingRebalance()
 	if err := ensureInputTopics(ctx, consumer, topics); err != nil {
 		return fmt.Errorf("prepare input topics: %w", err)
