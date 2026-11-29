@@ -174,7 +174,7 @@ func (f *rebalanceFixture) start(t *testing.T, beforeQuery func(context.Context)
 	return w
 }
 
-func (f *rebalanceFixture) expectOutput(t *testing.T, want map[string]int) {
+func (f *rebalanceFixture) expectOutput(t *testing.T, want map[string]int) []string {
 	t.Helper()
 	reader, err := kgo.NewClient(kgo.SeedBrokers(f.config.inputHost), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
 		f.config.outputTopic: {0: kgo.NewOffset().AtStart()},
@@ -188,6 +188,7 @@ func (f *rebalanceFixture) expectOutput(t *testing.T, want map[string]int) {
 		total += n
 	}
 	got := make(map[string]int)
+	var payloads []string
 	for n := 0; n < total; {
 		fetch := reader.PollRecords(f.ctx, total-n)
 		if errs := fetch.Errors(); len(errs) != 0 {
@@ -201,6 +202,7 @@ func (f *rebalanceFixture) expectOutput(t *testing.T, want map[string]int) {
 				t.Fatal(err)
 			}
 			got[doc.ID]++
+			payloads = append(payloads, string(r.Value))
 			n++
 		}
 	}
@@ -223,6 +225,7 @@ func (f *rebalanceFixture) expectOutput(t *testing.T, want map[string]int) {
 	if fetch.NumRecords() != 0 {
 		t.Fatal("unexpected extra output")
 	}
+	return payloads
 }
 
 // Exercise the production poll/process/commit loop through 1 -> 2 -> 1

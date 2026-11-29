@@ -8,6 +8,9 @@ set -euo pipefail
 name=streams-kafka-recovery
 bootstrap="$KAFKA_RELEASE_NAME.$KAFKA_NAMESPACE.svc.cluster.local:9092"
 image=ghcr.io/manticoresoftware/streams/worker-kafka-test:ci
+tag=$(awk '/^appVersion:/ { print $2; exit }' helm-chart/Chart.yaml)
+: "$tag"
+manticore_image="ghcr.io/manticoresoftware/streams/manticore:$tag"
 kubectl -n "$KAFKA_NAMESPACE" get service "$KAFKA_RELEASE_NAME" -o json |
   jq -e '.spec.ports | any(.port == 9092)' >/dev/null
 
@@ -24,15 +27,49 @@ spec:
   template:
     spec:
       restartPolicy: Never
+      initContainers:
+        - name: pq
+          image: $manticore_image
+          imagePullPolicy: Never
+          restartPolicy: Always
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              mkdir -p /tmp/streams-ci-pq
+              cat >/tmp/streams-ci-pq.conf <<'CONF'
+              searchd {
+                listen = 9308:http
+                listen = 9306:mysql41
+                data_dir = /tmp/streams-ci-pq
+                pid_file = /tmp/streams-ci-pq/searchd.pid
+                log = /tmp/streams-ci-pq/searchd.log
+                query_log = /tmp/streams-ci-pq/query.log
+              }
+              CONF
+              exec searchd --nodetach --config /tmp/streams-ci-pq.conf
+          startupProbe:
+            tcpSocket:
+              port: 9308
+            periodSeconds: 1
+            failureThreshold: 60
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
       containers:
         - name: tests
           image: $image
           imagePullPolicy: Never
           command: ["/worker.test"]
-          args: ["-test.v", "-test.run=^TestRealKafka(DeliveryRecovery|WorkerRebalance|WorkerSIGKILL)$", "-test.timeout=11m"]
+          args: ["-test.v", "-test.run=^TestRealKafka(DeliveryRecovery|WorkerRebalance|WorkerSIGKILL|JSLTE2E)$", "-test.timeout=11m"]
           env:
             - name: STREAMS_REAL_KAFKA_BROKERS
               value: "$bootstrap"
+            - name: STREAMS_REAL_PQ_URL
+              value: http://127.0.0.1:9308
             - name: STREAMS_JSLT_BUNDLE
               value: /usr/src/myapp/jslt-bundle.js
           resources:

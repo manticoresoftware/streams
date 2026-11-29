@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"syscall"
 	"testing"
 	"time"
@@ -92,10 +94,10 @@ func (f *rebalanceFixture) realMembers(t *testing.T, n int) *kfake.GroupInfo {
 			return false
 		}
 		g := resp.Groups[0]
-		if g.ErrorCode != 0 || g.GroupState != "Stable" || len(g.Members) != n {
+		if g.ErrorCode != 0 || g.State != "Stable" || len(g.Members) != n {
 			return false
 		}
-		info := &kfake.GroupInfo{Group: f.config.group, State: g.GroupState}
+		info := &kfake.GroupInfo{Group: f.config.group, State: g.State}
 		for _, member := range g.Members {
 			var assignment kmsg.ConsumerMemberAssignment
 			if err := assignment.ReadFrom(member.MemberAssignment); err != nil {
@@ -281,5 +283,77 @@ func TestRealKafkaWorkerSIGKILL(t *testing.T) {
 			}
 			f.expectOutput(t, map[string]int{"target": count, "after-restart": 1})
 		})
+	}
+}
+
+// A small full-pipeline golden test against an actual Manticore searchd,
+// with stable explicit rule IDs and no dependency on Java at runtime.
+func TestRealKafkaJSLTE2E(t *testing.T) {
+	if os.Getenv("STREAMS_REAL_KAFKA_BROKERS") == "" {
+		t.Skip("requires isolated real Kafka broker")
+	}
+	searchURL := os.Getenv("STREAMS_REAL_PQ_URL")
+	if searchURL == "" {
+		t.Fatal("isolated Manticore PQ instance is required")
+	}
+	f := newRealWorkerFixture(t)
+	c := f.config
+	c.searchURL = searchURL
+	c.rules, c.fields = []string{"title=>title"}, map[string]string{"title": "text"}
+	c.output = "0011"
+	c.jslt = `{"id": .id, "rules": .matching_queries, "clean": replace(.title, "<[^>]+>", "")}`
+	for _, sql := range []string{
+		"CREATE TABLE pq (title text) type='pq'",
+		`INSERT INTO pq (id,query,tags) VALUES (101,'alpha','{"tag":"red","externalquery":"alpha-rule"}'),(102,'beta','{"tag":"blue","externalquery":"beta-rule"}')`,
+	} {
+		if _, err := queryAt(f.ctx, searchURL, 10*time.Second, sql); err != nil {
+			t.Fatalf("prepare real PQ: %v", err)
+		}
+	}
+	m := newMetrics(c, time.Now())
+	m.markPQReady()
+	ctx, cancel := context.WithCancel(f.ctx)
+	done := make(chan error, 1)
+	go func() { done <- runWorker(ctx, c, m) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("JSLT worker stopped: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("JSLT worker did not stop")
+		}
+	})
+	f.offsets(t, 1, 1)
+	for _, value := range []string{
+		`{"id":"a","title":"<b>Alpha</b>"}`,
+		`{"id":"b","title":"Beta"}`,
+		`{"id":"unmatched","title":"gamma"}`,
+	} {
+		record := &kgo.Record{Topic: c.inputTopic, Partition: 0, Value: []byte(value)}
+		if err := f.sender.ProduceSync(f.ctx, record).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.offsets(t, 4, 1)
+	payloads := f.expectOutput(t, map[string]int{"a": 1, "b": 1})
+	want := map[string]string{
+		"a": `{"id":"a","rules":[{"queryid":101,"tag":"red","query":"alpha-rule"}],"clean":"Alpha"}`,
+		"b": `{"id":"b","rules":[{"queryid":102,"tag":"blue","query":"beta-rule"}],"clean":"Beta"}`,
+	}
+	for _, payload := range payloads {
+		var got, expected map[string]any
+		if err := json.Unmarshal([]byte(payload), &got); err != nil {
+			t.Fatal(err)
+		}
+		id, ok := got["id"].(string)
+		if !ok {
+			t.Fatalf("missing output ID: %s", payload)
+		}
+		if err := json.Unmarshal([]byte(want[id]), &expected); err != nil || !reflect.DeepEqual(got, expected) {
+			t.Fatalf("JSLT E2E %s: got %s, want %s", id, payload, want[id])
+		}
 	}
 }
