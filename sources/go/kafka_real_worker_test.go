@@ -229,18 +229,25 @@ func TestRealKafkaWorkerSIGKILL(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			f := newRealWorkerFixture(t)
 			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if phase == "before-output" {
 					select {
 					case entered <- struct{}{}:
 					default:
 					}
-					<-r.Context().Done()
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
 					return
 				}
 				fmt.Fprint(w, `[{"data":[{"id":1,"documents":"1","tags":"{}","query":"test"}]}]`)
 			}))
 			t.Cleanup(server.Close)
+			// Release the blocked HTTP handler even if the server has not yet
+			// detected the killed client's closed connection.
+			t.Cleanup(func() { close(release) })
 			var marker string
 			if phase == "after-ack-before-commit" {
 				marker = filepath.Join(t.TempDir(), "before-commit")
