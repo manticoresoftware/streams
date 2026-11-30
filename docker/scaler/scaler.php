@@ -2,7 +2,8 @@
 
 class Scaler
 {
-    const SCALE_DELAY = 300;
+    /* Default seconds between two replica changes; SCALE_DELAY env overrides it */
+    const SCALE_DELAY = 900;
 
     private $lag;
     private $lastQueryProcessingTime = null;
@@ -10,6 +11,11 @@ class Scaler
     private $threads = 1;
     private $batchSize = 0;
     private $label;
+    private $groupLag = null;
+    private $groupMembers = null;
+    private $groupStable = null;
+    private $readyReplicas = 0;
+    private $rolloutInProgress = false;
 
     private $maxBatchSize;
     private $minThreads = 1;
@@ -60,6 +66,9 @@ class Scaler
                 'lastQueryProcessingTime',
                 'batchSize',
                 'maxBatchSize',
+                'groupLag',
+                'groupMembers',
+                'groupStable',
             ] as $k
         ) {
             if (isset($_POST[$k])) {
@@ -67,7 +76,7 @@ class Scaler
             }
         }
 
-        $this->threads = $this->getThreads();
+        $this->loadStatefulSet();
 
         $this->docsPerSecond = $this->getWorkerProcessing();
 
@@ -101,45 +110,40 @@ class Scaler
     public function check(): void
     {
         if ($this->lag !== null) {
-            if ((int)$this->lag !== 0 && $this->docsPerSecond !== 0) {
-                $lagProcessingTime = $this->lag / $this->docsPerSecond;
-            } elseif ((int)$this->lag !== 0 && $this->docsPerSecond === 0) {
-                $lagProcessingTime = 11;
-            } else {
-                $lagProcessingTime = 0;
+            $decision = ScalingDecision::decide([
+                'ownLag'                  => $this->lag,
+                'groupLag'                => $this->groupLag,
+                'groupMembers'            => $this->groupMembers,
+                'groupStable'             => (int)$this->groupStable === 1,
+                'docsPerSecond'           => $this->docsPerSecond,
+                'threads'                 => $this->threads,
+                'readyReplicas'           => $this->readyReplicas,
+                'rolloutInProgress'       => $this->rolloutInProgress,
+                'batchSize'               => $this->batchSize,
+                'maxBatchSize'            => $this->maxBatchSize,
+                'lastQueryProcessingTime' => $this->lastQueryProcessingTime,
+                'maxQueryProcessingTime'  => $this->maxQueryProcessingTime,
+            ]);
+
+            $this->response->lagProcessingTime      = $decision['lagProcessingTime'];
+            $this->response->groupLagProcessingTime = $decision['groupLagProcessingTime'];
+            $this->response->lag                    = $this->lag;
+            $this->response->groupLag               = $this->groupLag;
+            $this->response->docsPerSecond          = $this->docsPerSecond;
+            $this->response->reason                 = $decision['reason'];
+
+            if ($decision['batch'] === 'inc') {
+                $this->increaseBatch();
+            } elseif ($decision['batch'] === 'dec') {
+                $this->decreaseBatch();
             }
 
-
-            $this->response->lagProcessingTime = $lagProcessingTime;
-            $this->response->lag               = $this->lag;
-            $this->response->docsPerSecond     = $this->docsPerSecond;
-
-
-            if ( ! empty($this->lastQueryProcessingTime) && $this->lastQueryProcessingTime >= $this->maxQueryProcessingTime) {
+            if ($decision['scale'] === 'up') {
                 $this->scaleUp();
-                $this->response->reason = "Scale by latency";
-            } elseif ( ! empty($this->batchSize) && ! empty($this->maxBatchSize) && $this->batchSize >= $this->maxBatchSize
-                && $lagProcessingTime > 10
-            ) {
-                $this->scaleUp();
-                $this->response->reason = "Scale cause max batch";
-            } elseif ($lagProcessingTime > 10) {
-                if ($this->threads > 1) {
-                    $this->scaleUp();
-                }
-                $this->increaseBatch();
-                $this->response->reason = "Inc batch cause lag processing > 10";
-            } elseif ($lagProcessingTime < 10) {
-                if ($this->threads == 1) {
-                    $this->decreaseBatch();
-                    $this->response->reason = "Dec batch cause lag processing < 10";
-                } else {
-                    $this->scaleDown();
-                    $this->response->reason = "Scale down cause lag processing < 10";
-                }
+            } elseif ($decision['scale'] === 'down') {
+                $this->scaleDown();
             }
         }
-
 
         $this->response->printResponse();
     }
@@ -225,23 +229,38 @@ class Scaler
         $this->setNextScaling();
     }
 
-    private function getThreads(): int
+    /**
+     * Desired and ready replicas of the pipeline statefulset, and whether it is being rolled out.
+     */
+    private function loadStatefulSet(): void
     {
         $host
-                 = "https://kubernetes.default.svc/apis/apps/v1/namespaces/$this->namespace/statefulsets/$this->releaseName-$this->label-pipeline/scale";
+                 = "https://kubernetes.default.svc/apis/apps/v1/namespaces/$this->namespace/statefulsets/$this->releaseName-$this->label-pipeline";
         $request = $this->curl->get($host);
-        if (isset($request['result']['status']['replicas'])) {
-            return (int)$request['result']['status']['replicas'];
-        }
+        $sts     = $request['result'] ?? [];
 
-        return 1;
+        $this->threads       = (int)($sts['spec']['replicas'] ?? $sts['status']['replicas'] ?? 1);
+        $this->readyReplicas = (int)($sts['status']['readyReplicas'] ?? 0);
+
+        $status                  = $sts['status'] ?? [];
+        $this->rolloutInProgress = empty($sts)
+            || ($status['observedGeneration'] ?? 0) < ($sts['metadata']['generation'] ?? 0)
+            || ($status['currentRevision'] ?? '') !== ($status['updateRevision'] ?? '')
+            || (int)($status['updatedReplicas'] ?? 0) < $this->threads;
+    }
+
+    private function scaleDelay(): int
+    {
+        $delay = getenv('SCALE_DELAY');
+
+        return is_numeric($delay) && (int)$delay > 0 ? (int)$delay : self::SCALE_DELAY;
     }
 
     private function setNextScaling()
     {
         file_put_contents(
             DIRECTORY_SEPARATOR.'tmp'.DIRECTORY_SEPARATOR.$this->label.'.dat',
-            time() + self::SCALE_DELAY
+            time() + $this->scaleDelay()
         );
     }
 

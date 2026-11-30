@@ -7,6 +7,8 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
 
+import manticore.Kafka.GroupState;
+
 public class ScalingMetrics {
     protected Long lag;
     protected Float lastQueryProcessingTime;
@@ -18,11 +20,20 @@ public class ScalingMetrics {
     protected final Long measureTime;
     protected Integer minThreads = 0;
     protected Integer maxThreads = 0;
+    protected volatile GroupState groupState;
 
     public ScalingMetrics(WorkerConfig config) {
         this.measureTime = config.getProcessedMeasureTime();
         this.scalerHost = config.getScalerHost();
         this.processLabel = config.getProcessLabel();
+    }
+
+    /**
+     * State of the whole consumer group; null when it could not be read. Without it the scaler
+     * only adjusts the batch size and never changes the replica count.
+     */
+    public void setGroupState(GroupState groupState) {
+        this.groupState = groupState;
     }
 
     public void setLag(Long lag) {
@@ -89,6 +100,12 @@ public class ScalingMetrics {
         metrics.put("lastQueryProcessingTime", lastQueryProcessingTime);
         metrics.put("batchSize", batchSize);
         metrics.put("maxBatchSize", maxBatchSize);
+        GroupState group = groupState;
+        if (group != null) {
+            metrics.put("groupLag", group.lag);
+            metrics.put("groupMembers", group.members);
+            metrics.put("groupStable", group.stable ? 1 : 0);
+        }
 
         Worker.getLogger().info("[ScalingMetrics] Sending metrics for process {} to scaler {}: Lag: {}, Label: {}, Batch size: {}/{}",
                 processLabel, scalerHost, lag, processLabel, batchSize, maxBatchSize);
