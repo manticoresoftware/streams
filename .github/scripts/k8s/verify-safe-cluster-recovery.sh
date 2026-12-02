@@ -153,15 +153,33 @@ if grep -Fq 'start the cluster from local data (safe_to_bootstrap: 1)' <<< "$out
   echo "FAIL ($mode): pod-0 forcibly enabled bootstrap despite stale data" >&2
   exit 1
 fi
-# Explicitly read the flag: a failed kubectl exec must not count as a safe refusal.
-grastate=$(node 0 cat /var/lib/manticore/grastate.dat)
+# A failed cluster startup may leave no grastate.dat. Distinguish an absent
+# file from a failed kubectl exec or read; absence alone is not a safety check.
+grastate=$(node 0 sh -ec '
+  if [ -e /var/lib/manticore/grastate.dat ]; then
+    cat /var/lib/manticore/grastate.dat
+  else
+    echo "grastate.dat is absent"
+  fi
+')
 printf '%s\n' "$grastate"
 if grep -Eq '^safe_to_bootstrap:[[:space:]]*1[[:space:]]*$' <<< "$grastate"; then
   echo "FAIL ($mode): pod-0 enabled bootstrap despite stale data" >&2
   exit 1
 fi
 
-state=$(status 0 status 2>/dev/null || true)
+# Check the actual cluster state even when the file is absent. A successful
+# SQL query may return no cluster status if searchd is running standalone.
+# If SQL is unavailable, require explicit evidence that searchd is stopped.
+if ! state=$(status 0 status); then
+  process=$(node 0 sh -ec 'supervisorctl status searchd || [ "$?" -eq 3 ]')
+  printf '%s\n' "$process"
+  if ! grep -Eq '^searchd[[:space:]]+(STOPPED|EXITED|FATAL)([[:space:]]|$)' <<< "$process"; then
+    echo 'TEST FAILED: cannot establish pod-0 cluster state' >&2
+    exit 1
+  fi
+  state=stopped
+fi
 echo "pod-0 cluster status: ${state:-unavailable}"
 if [[ $state == primary ]]; then
   if ! sql 0 "SELECT id FROM pq WHERE id = $rule_id" | grep -qw "$rule_id"; then
