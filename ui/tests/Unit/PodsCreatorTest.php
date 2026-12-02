@@ -243,6 +243,67 @@ class PodsCreatorTest extends TestCase
         $streamsService->createConfigmap("testname");
     }
 
+    private function statefulSet(string $serviceName): array
+    {
+        return [
+            'apiVersion' => 'apps/v1',
+            'kind'       => 'StatefulSet',
+            'metadata'   => ['name' => 'ms-m1-pipeline'],
+            'spec'       => ['serviceName' => $serviceName, 'replicas' => 1],
+        ];
+    }
+
+    private function replacingService(): StreamsService
+    {
+        return new class ($this->curl, $this->stream, $this->defaultValues) extends StreamsService {
+            public function replace(string $url, array $yaml): bool
+            {
+                return $this->replaceResource($url, $yaml);
+            }
+        };
+    }
+
+    public function testRecreateStatefulSetDoesNotTreatServerErrorAsDeletion(): void
+    {
+        $url = 'https://kubernetes.default.svc/apis/apps/v1/namespaces/ns/statefulsets';
+        $this->curl = Mockery::mock(KubeService::class);
+        $reads = 0;
+        $deletionConfirmed = false;
+        $this->curl->shouldReceive('get')->with("$url/ms-m1-pipeline")->andReturnUsing(
+            function () use (&$reads, &$deletionConfirmed) {
+                ++$reads;
+                if ($reads === 1) {
+                    return ['status' => CurlService::STATUS_SUCCESS, 'result' => $this->statefulSet('m1-pipeline')];
+                }
+                if ($reads === 2) {
+                    return ['status' => CurlService::STATUS_ERROR, 'message' => 'Request error. Status = 500'];
+                }
+                $deletionConfirmed = true;
+                return ['status' => CurlService::STATUS_ERROR, 'message' => 'Request error. Status = 404'];
+            }
+        );
+        $this->curl->shouldReceive('remove')->with("$url/ms-m1-pipeline?propagationPolicy=Orphan")->zeroOrMoreTimes()
+            ->andReturn(['status' => CurlService::STATUS_SUCCESS]);
+        $this->curl->shouldReceive('getError')->andReturn('Temporary Kubernetes API error');
+        $this->curl->shouldReceive('sendFile')->with($url, Mockery::any())->zeroOrMoreTimes()
+            ->andReturnUsing(function () use (&$deletionConfirmed) {
+                self::assertTrue($deletionConfirmed, 'Do not recreate the StatefulSet before confirming its deletion');
+                return ['status' => CurlService::STATUS_SUCCESS];
+            });
+        // Before #23 this is an ordinary PUT; the immutable serviceName is
+        // rejected by Kubernetes. No delete/recreate is attempted.
+        $this->curl->shouldReceive('replaceRequest')->with("$url/ms-m1-pipeline", Mockery::any())
+            ->zeroOrMoreTimes()->andReturn(['status' => CurlService::STATUS_ERROR, 'message' => 'Request error. Status = 422']);
+
+        // Both the historical PUT rejection and a safe recreation are acceptable.
+        // A POST before a confirmed 404 is not.
+        $result = $this->replacingService()->replace($url, $this->statefulSet('m1-pipeline-replication'));
+        self::assertGreaterThanOrEqual(1, $reads);
+        if ($result) {
+            self::assertTrue($deletionConfirmed);
+        }
+    }
+
     public function testRemoveConfigmap(): void
     {
         $this->curl = Mockery::mock(KubeService::class);
