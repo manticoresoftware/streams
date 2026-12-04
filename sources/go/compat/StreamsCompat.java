@@ -3,6 +3,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.schibsted.spt.data.jslt.Expression;
 import com.schibsted.spt.data.jslt.Parser;
+import com.jsoniter.JsonIterator;
+import com.jsoniter.output.JsonStream;
 import manticore.JsonTransformer;
 import manticore.LoggerProvider;
 import manticore.WorkerConfig;
@@ -40,6 +42,18 @@ public class StreamsCompat {
             @Override public List<String> getRules() { return mappingRules; }
             @Override public Map<String, String> getManticoreFields() { return fields; }
         });
+        if (mode.equals("pq")) {
+            // Use the same parse/serialize sequence as ManticoreBatch before
+            // the legacy PHP lowercase stage. No production Java code changes.
+            return document -> {
+                try {
+                    Object mapped = JsonIterator.deserialize(mapper.transform(document), Object.class);
+                    return JsonStream.serialize(Collections.singletonList(mapped));
+                } finally {
+                    mapper.clean();
+                }
+            };
+        }
         return document -> {
             try {
                 ObjectNode result = JSON.createObjectNode();

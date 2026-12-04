@@ -178,7 +178,7 @@ func readScalerGroupState(ctx context.Context, admin *kgo.Client, group string, 
 			}
 			key := scalerPartition{t.Topic, p.Partition}
 			pos, ok := positions[key]
-			if !ok || seen[key] || p.Offset < 0 {
+			if !ok || seen[key] || p.Offset < 0 || p.Offset < pos {
 				return scalerGroupState{}, fmt.Errorf("incomplete or unexpected end offset")
 			}
 			seen[key] = true

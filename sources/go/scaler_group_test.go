@@ -50,7 +50,7 @@ func TestScalerGroupLagAcrossPartitions(t *testing.T) {
 }
 
 func TestScalerOmitsInvalidGroupSnapshot(t *testing.T) {
-	var received []map[string]string
+	received := make(chan map[string]string, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			t.Error(err)
@@ -59,7 +59,7 @@ func TestScalerOmitsInvalidGroupSnapshot(t *testing.T) {
 		for _, key := range []string{"lag", "groupLag", "groupMembers", "groupStable"} {
 			row[key] = r.FormValue(key)
 		}
-		received = append(received, row)
+		received <- row
 		io.WriteString(w, `{"batchSize":10}`)
 	}))
 	defer server.Close()
@@ -77,10 +77,10 @@ func TestScalerOmitsInvalidGroupSnapshot(t *testing.T) {
 	if len(received) != 2 {
 		t.Fatalf("got %d scaler reports", len(received))
 	}
-	if r := received[0]; r["lag"] != "0" || r["groupLag"] != "7" || r["groupMembers"] != "2" || r["groupStable"] != "1" {
+	if r := <-received; r["lag"] != "0" || r["groupLag"] != "7" || r["groupMembers"] != "2" || r["groupStable"] != "1" {
 		t.Fatalf("valid group report: %+v", r)
 	}
-	if r := received[1]; r["lag"] != "0" || r["groupLag"] != "" || r["groupMembers"] != "" || r["groupStable"] != "" {
+	if r := <-received; r["lag"] != "0" || r["groupLag"] != "" || r["groupMembers"] != "" || r["groupStable"] != "" {
 		t.Fatalf("invalid group report reused stale group state: %+v", r)
 	}
 }

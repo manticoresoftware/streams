@@ -29,6 +29,7 @@ type metrics struct {
 	instance                            string
 	firstAssignment, firstReady         sync.Once
 	hasAssignment                       atomic.Bool
+	assignmentEpoch                     atomic.Uint64
 	pqReady                             chan struct{}
 	registry                            *prometheus.Registry
 	latency                             map[string]prometheus.Histogram
@@ -106,6 +107,12 @@ func (m *metrics) handler() http.Handler {
 
 func (m *metrics) assigned(assigned bool) {
 	m.hasAssignment.Store(assigned)
+	m.assignmentEpoch.Add(1)
+	if !assigned {
+		m.mu.Lock()
+		m.freshLag = false
+		m.mu.Unlock()
+	}
 	if assigned {
 		m.firstAssignment.Do(func() { slog.Info("Kafka partitions assigned after " + time.Since(m.start).String()) })
 		m.logFirstReady()
@@ -206,10 +213,11 @@ func (m *metrics) updateScalerWithGroup(ctx context.Context, groupState func(con
 	// Kafka polling/processing path. Omit it on an incomplete or unstable
 	// snapshot; a group-aware scaler must then hold the replica count.
 	if groupState != nil && m.hasAssignment.Load() {
+		epoch := m.assignmentEpoch.Load()
 		groupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		state, err := groupState(groupCtx)
 		cancel()
-		if err == nil && m.hasAssignment.Load() {
+		if err == nil && m.hasAssignment.Load() && epoch == m.assignmentEpoch.Load() {
 			v.Set("groupLag", strconv.FormatInt(state.lag, 10))
 			v.Set("groupMembers", strconv.Itoa(state.members))
 			v.Set("groupStable", "1")
@@ -278,7 +286,9 @@ func (m *metrics) scaleLoop(ctx context.Context) {
 				prevCPU = total
 				prev = now
 			}
-			m.updateScalerWithGroup(ctx, groupState)
+			if m.hasAssignment.Load() {
+				m.updateScalerWithGroup(ctx, groupState)
+			}
 		}
 	}
 }
