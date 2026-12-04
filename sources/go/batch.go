@@ -85,6 +85,7 @@ func splitQueryError(err error) bool {
 }
 
 func (p *batchProcessor) percolate(ctx context.Context, docs []batchDocument) ([]map[string]any, error) {
+	prepareStart := time.Now()
 	mapped := make([]any, len(docs))
 	for i := range docs {
 		mapped[i] = docs[i].mapped
@@ -98,6 +99,7 @@ func (p *batchProcessor) percolate(ctx context.Context, docs []batchDocument) ([
 		return nil, err
 	}
 	cmd := "CALL PQ ('pq', (" + quoteSQL(lower) + "), 1 as docs, 1 as query)"
+	p.metrics.observe("prepare", time.Since(prepareStart))
 	for attempt := 1; ; attempt++ {
 		start := time.Now()
 		rows, err := p.query(ctx, cmd)
@@ -140,6 +142,13 @@ func (p *batchProcessor) processChunk(ctx context.Context, docs []batchDocument,
 	}
 	var outgoing []string
 	matched, sent := 0, 0
+	var jsltElapsed time.Duration
+	var jsltCalls int
+	defer func() {
+		if jsltCalls > 0 {
+			p.metrics.observe("jslt", jsltElapsed)
+		}
+	}()
 	rules := make(map[string]int)
 	flush := func() error {
 		if len(outgoing) == 0 {
@@ -157,7 +166,10 @@ func (p *batchProcessor) processChunk(ctx context.Context, docs []batchDocument,
 	emit := func(value string) error {
 		if p.jslt != nil {
 			var err error
+			at := time.Now()
 			value, err = p.jslt(value)
+			jsltElapsed += time.Since(at)
+			jsltCalls++
 			if err != nil {
 				return fmt.Errorf("transform output with JSLT: %w", err)
 			}
@@ -205,7 +217,9 @@ func (p *batchProcessor) processChunk(ctx context.Context, docs []batchDocument,
 	p.metrics.observe("batch", elapsed)
 	p.metrics.processed(ctx, len(docs), matched, sent, rules, elapsed)
 	if os.Getenv("STREAMS_BENCH_TRACE") == "1" {
-		slog.Info("benchmark PQ batch", "input", len(docs), "matched", matched, "sent", sent)
+		slog.Info("benchmark PQ batch", "input", len(docs), "matched", matched, "sent", sent, "elapsed", elapsed, "jslt_calls", jsltCalls, "jslt_time", jsltElapsed)
+	} else {
+		slog.Debug("PQ batch processed", "input", len(docs), "matched", matched, "sent", sent, "elapsed", elapsed, "jslt_calls", jsltCalls, "jslt_time", jsltElapsed)
 	}
 	return nil
 }

@@ -131,3 +131,37 @@ func TestPHPScalerBatchSize(t *testing.T) {
 		}
 	}
 }
+
+func TestSuspendedWorkerReadiness(t *testing.T) {
+	m := newMetrics(config{suspend: true, batchSize: 1}, time.Now())
+	handler := m.handler()
+	for _, path := range []string{"/live", "/ready"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("suspended %s = %d, want 200 to allow StatefulSet resume", path, rec.Code)
+		}
+	}
+	if m.isReady() {
+		t.Fatal("suspended worker must not report processing readiness")
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), "worker_suspended{") || !strings.Contains(rec.Body.String(), "} 1") {
+		t.Fatal("suspension metric missing")
+	}
+}
+
+func TestProfilerIsNotOnHealthListener(t *testing.T) {
+	m := newMetrics(config{}, time.Now())
+	rec := httptest.NewRecorder()
+	m.handler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/pprof/", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("public health listener exposed profiler: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	localProfileHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/debug/pprof/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("local profile mux: %d", rec.Code)
+	}
+}

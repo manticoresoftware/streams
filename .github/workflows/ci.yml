@@ -392,6 +392,9 @@ jobs:
       - name: Measure JVM-free worker memory after Kafka
         if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
         run: bash .github/scripts/k8s/report-worker-memory.sh after-kafka
+      - name: Verify StatefulSet suspend and resume without manual pod deletion
+        if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
+        run: bash .github/scripts/k8s/verify-worker-suspend-resume.sh
       - name: Collect diagnostics
         if: always() && (github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true')
         run: bash .github/scripts/k8s/collect-diagnostics.sh artifacts/k8s

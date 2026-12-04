@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"math"
 	"strings"
 	"sync"
@@ -357,9 +358,16 @@ func consumeBatches(ctx context.Context, c config, m *metrics, consumer *kgo.Cli
 					return err
 				}
 			}
-			if err := deliverBatch(ctx, c, pending, p.process, consumer.CommitRecords); err != nil {
+			start := time.Now()
+			if err := deliverBatch(ctx, c, pending, p.process, func(ctx context.Context, records ...*kgo.Record) error {
+				at := time.Now()
+				err := consumer.CommitRecords(ctx, records...)
+				m.observe("commit", time.Since(at))
+				return err
+			}); err != nil {
 				return err
 			}
+			slog.Debug("Kafka batch committed", "input", len(pending), "elapsed", time.Since(start))
 			pending = nil
 			firstBatch = false
 			consumer.AllowRebalance()

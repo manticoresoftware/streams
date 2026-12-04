@@ -60,7 +60,7 @@ func newMetrics(c config, start time.Time) *metrics {
 		m.registry.MustRegister(g)
 		return g
 	}
-	for stage, name := range map[string]string{"mapping": "worker_mapping_time", "query": "worker_query_time", "produce": "worker_kafka_produce_time", "consume": "worker_kafka_consume_time", "batch": "worker_batch_handling_time"} {
+	for stage, name := range map[string]string{"mapping": "worker_mapping_time", "query": "worker_query_time", "produce": "worker_kafka_produce_time", "consume": "worker_kafka_consume_time", "batch": "worker_batch_handling_time", "prepare": "worker_pq_prepare_time", "jslt": "worker_jslt_time", "commit": "worker_kafka_commit_time"} {
 		m.latency[stage] = hist(name, "Seconds spent in the "+stage+" stage.")
 	}
 	m.input = hist("worker_processed_docs_count", "Documents processed per batch.")
@@ -70,6 +70,10 @@ func newMetrics(c config, start time.Time) *metrics {
 	m.ram = gauge("worker_consumption_ram", "Bytes occupied by objects in the worker heap.", labels)
 	m.batchSize = gauge("worker_batch_size", "Target batch size.", labels)
 	m.batchSize.Set(float64(c.batchSize))
+	suspended := gauge("worker_suspended", "Whether this worker is intentionally suspended.", labels)
+	if c.suspend {
+		suspended.Set(1)
+	}
 	m.ruleCount = gauge("worker_rules_count", "Number of rules in the pipeline.", prometheus.Labels{
 		"instance": m.instance, "pipeline": c.label, "consumer_group": c.group, "processing_label": c.processingName})
 	m.kafkaLag = gauge("kafka_lag", "Kafka lag.", kafkaLabels)
@@ -83,6 +87,13 @@ func (m *metrics) handler() http.Handler {
 	mux.Handle("/metrics", promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/live", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, _ *http.Request) {
+		// A deliberately suspended worker must not block an OrderedReady
+		// StatefulSet rollout. It never joins Kafka; the Manticore container
+		// still has its own readiness probe. isReady remains processing-only.
+		if m.c.suspend {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if !m.isReady() {
 			http.Error(w, "waiting for Kafka assignment and Manticore", http.StatusServiceUnavailable)
 			return

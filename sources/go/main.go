@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -46,7 +47,15 @@ func serveWorker(ctx context.Context) error {
 		}
 	}()
 	slog.Info("worker HTTP listener started", "elapsed", time.Since(start))
+	if os.Getenv("STREAMS_PPROF") == "1" {
+		profile, err := startLocalProfiler()
+		if err != nil {
+			return fmt.Errorf("start local profiler: %w", err)
+		}
+		defer profile.Close()
+	}
 	if c.suspend {
+		slog.Info("Worker intentionally suspended; waiting for replacement by the StatefulSet controller")
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -71,6 +80,33 @@ func serveWorker(ctx context.Context) error {
 		return cause
 	}
 	return err
+}
+
+// Profiling is explicitly enabled, loopback-only, and never registered on
+// the public health/metrics listener. Kubernetes port-forward can reach it.
+func startLocalProfiler() (*http.Server, error) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:6060")
+	if err != nil {
+		return nil, err
+	}
+	srv := &http.Server{Handler: localProfileHandler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("local profiler stopped", "error", err)
+		}
+	}()
+	slog.Info("Local Go profiler enabled", "address", listener.Addr().String())
+	return srv, nil
+}
+
+func localProfileHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	return mux
 }
 
 func main() {
