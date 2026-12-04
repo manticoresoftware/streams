@@ -286,8 +286,12 @@ jobs:
         if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
         run: bash .github/scripts/k8s/publish-kafka-fixture.sh
       - name: Verify Kafka processing result
+        id: kafka_processing
         if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
         run: bash .github/scripts/k8s/verify-kafka-processing.sh
+      - name: Verify safe bootstrap with retained peer PVCs
+        if: ${{ !cancelled() && steps.kafka_processing.outcome == 'success' }}
+        run: bash .github/scripts/k8s/verify-retained-replica-data.sh single
       - name: Collect diagnostics
         if: always() && (github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true')
         run: bash .github/scripts/k8s/collect-diagnostics.sh artifacts/k8s
