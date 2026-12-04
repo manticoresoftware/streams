@@ -16,6 +16,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 type rateSample struct {
@@ -186,6 +187,10 @@ func (m *metrics) lag(_ context.Context, lag, offset int64, _ int) int {
 }
 
 func (m *metrics) updateScaler(ctx context.Context) {
+	m.updateScalerWithGroup(ctx, nil)
+}
+
+func (m *metrics) updateScalerWithGroup(ctx context.Context, groupState func(context.Context) (scalerGroupState, error)) {
 	m.mu.Lock()
 	if !m.freshLag {
 		m.mu.Unlock()
@@ -197,6 +202,21 @@ func (m *metrics) updateScaler(ctx context.Context) {
 		"maxBatchSize": {strconv.Itoa(m.c.maxBatchSize)}, "batchSize": {strconv.Itoa(m.target)},
 		"lastQueryProcessingTime": {strconv.FormatFloat(m.lastBatch.Seconds(), 'f', 3, 64)}}
 	m.mu.Unlock()
+	// The group-wide snapshot is read on the metrics goroutine, not the
+	// Kafka polling/processing path. Omit it on an incomplete or unstable
+	// snapshot; a group-aware scaler must then hold the replica count.
+	if groupState != nil && m.hasAssignment.Load() {
+		groupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		state, err := groupState(groupCtx)
+		cancel()
+		if err == nil && m.hasAssignment.Load() {
+			v.Set("groupLag", strconv.FormatInt(state.lag, 10))
+			v.Set("groupMembers", strconv.Itoa(state.members))
+			v.Set("groupStable", "1")
+		} else if err != nil {
+			slog.Debug("Kafka group scaling snapshot unavailable", "error", err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	b, err := post(ctx, "http://"+m.c.scalerHost+"/", "application/x-www-form-urlencoded", []byte(v.Encode()))
@@ -226,6 +246,19 @@ func (m *metrics) updateScaler(ctx context.Context) {
 }
 
 func (m *metrics) scaleLoop(ctx context.Context) {
+	var groupState func(context.Context) (scalerGroupState, error)
+	// Fixed-size pipelines do not need extra Kafka admin traffic.
+	if m.c.minThreads != m.c.maxThreads {
+		admin, err := kgo.NewClient(kgo.SeedBrokers(kafkaNames(m.c.inputHost)...))
+		if err != nil {
+			slog.Warn("cannot create Kafka scaler admin client", "error", err)
+		} else {
+			defer admin.Close()
+			groupState = func(ctx context.Context) (scalerGroupState, error) {
+				return readScalerGroupState(ctx, admin, m.c.group, kafkaNames(m.c.inputTopic))
+			}
+		}
+	}
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	var prevCPU float64
@@ -245,7 +278,7 @@ func (m *metrics) scaleLoop(ctx context.Context) {
 				prevCPU = total
 				prev = now
 			}
-			m.updateScaler(ctx)
+			m.updateScalerWithGroup(ctx, groupState)
 		}
 	}
 }
