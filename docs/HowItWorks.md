@@ -35,7 +35,8 @@ If none is reachable, the pod starts the cluster from its own data only when tha
   data even when its pod does not exist. If Kubernetes cannot confirm these conditions, the pod waits.
 
 Otherwise the pod waits, rechecks every 5 seconds and sends a notification, without starting a second cluster
-from possibly stale data. If all pods were stopped at once (e.g. a node crash), Galera marks none of them as
+from possibly stale data. The pod stays NotReady, but startup and liveness probes allow the supervised
+recovery process to wait. If all pods were stopped at once (e.g. a node crash), Galera marks none of them as
 safe. Then choose the pod with the newest data (the highest `seqno` in `grastate.dat`, or the one that was
 primary last) and set `safe_to_bootstrap: 1` in its `grastate.dat`; it starts the cluster within seconds and the
 other pods join it.

@@ -90,15 +90,8 @@ function runAlter($needAlter)
 
 
 const GRASTATE = '/var/lib/manticore/grastate.dat';
+const BOOTSTRAP_WAIT = '/tmp/manticore-bootstrap-wait.pid';
 
-/** Exposes setting the stored cluster node list, including to an empty list */
-class StreamsClusterJson extends ManticoreStreamsJson
-{
-    public function setNodes(array $nodes): void
-    {
-        $this->replaceNodesList($nodes);
-    }
-}
 
 /** Kubernetes API errors are thrown, not exit(1): replica.php must not die on a temporary API error */
 class StreamsApiClient extends ApiClient
@@ -227,31 +220,11 @@ function isSafeToBootstrap(): bool
 }
 
 /**
- * Like manticoresearch-helm, the cluster nodes are checked with a real connection before searchd
- * starts, so a running peer is found even if its pod is NotReady (manticoresoftware/streams#20).
- * A live peer can only be another pod of this statefulset, so the candidates are those pods by DNS
- * name (the replication service publishes not-ready addresses); the IPs stored in manticore.json are
- * not probed: they change on every pod restart and probing dead IPs outlasts the startup probe.
- * Live peers become the node list and searchd joins them. A peer created by the statefulset before its
- * governing service changed (a rolling update after the replication service was split from the
- * client one) is only resolvable through its own subdomain, so it is reached by that name.
- *
- * With no live peer the cluster is started from local data (an empty node list) only by a node that
- * may do it without losing data:
- * - Galera marked it safe_to_bootstrap: 1, i.e. it left the cluster last. Any pod can be that node,
- *   which is why the statefulset starts its pods in parallel. The others wait and then join it;
- * - it is the only pod, the statefulset wants exactly one replica and no other data PVC of the
- *   statefulset exists (after a crash Galera leaves 0 even on a single node). An absent pod may
- *   still have a retained PVC with newer data, so the pod count alone is not sufficient.
- * Otherwise another node may have newer data, or may be running but not reachable (e.g. a DNS
- * failure; a NotReady pod may still run the cluster), and a second cluster started from this node's
- * data would mean a split brain and lost writes. So the node waits and checks again, without starting
- * searchd (with no cluster to join, the start would create a new one). The same if the Kubernetes API
- * can't be read or shows a ready peer. If all nodes stopped at once none is marked safe: an operator
- * sets safe_to_bootstrap: 1 in grastate.dat on the node with the newest data and it starts the cluster.
+ * Probe current pod DNS rather than saved IPs, including NotReady peers. Only clear the saved
+ * list when the Galera marker or the verified singleton allows a bootstrap (see HowItWorks.md).
  */
 function refreshClusterNodes(
-    StreamsClusterJson $manticoreJson,
+    ManticoreStreamsJson $manticoreJson,
     StreamsApiClient $api,
     array $labels,
     string $hostname,
@@ -269,7 +242,7 @@ function refreshClusterNodes(
             file_put_contents(GRASTATE,
                 preg_replace('/^safe_to_bootstrap:\\s*0\\s*$/m', 'safe_to_bootstrap: 1', $grastate));
         }
-        $manticoreJson->setNodes([]);
+        $manticoreJson->setClusterNodes([]);
 
         return;
     }
@@ -279,39 +252,44 @@ function refreshClusterNodes(
         $pods         = [];
         $ownPod       = null;
         $ownSubdomain = null;
-        if ( ! (defined('DEV') && DEV === true)) {
-            try {
-                $list = $api->getManticorePods($labels);
-                if ( ! isset($list['items'])) {
-                    throw new RuntimeException('no pod list in the response');
-                }
-                foreach ($list['items'] as $pod) {
-                    $name = $pod['metadata']['name'] ?? '';
-                    if ($name === $hostname) {
-                        $ownPod = $pod;
-                        $ownSubdomain = $pod['spec']['subdomain'] ?? null;
-                    } elseif ($name !== '') {
-                        $pods[$name] = $pod;
-                    }
-                }
-            } catch (Throwable $exception) {
-                Analog::log("Can't list pods: ".$exception->getMessage());
-                waitBeforeBootstrap("can't list the pods of the cluster", $hostname, $pipeline, $notification, $notified);
-                continue;
+        try {
+            $list = $api->getManticorePods($labels);
+            if ( ! isset($list['items'])) {
+                throw new RuntimeException('no pod list in the response');
             }
+            foreach ($list['items'] as $pod) {
+                $name = $pod['metadata']['name'] ?? '';
+                if ($name === $hostname) {
+                    $ownPod = $pod;
+                    $ownSubdomain = $pod['spec']['subdomain'] ?? null;
+                } elseif ($name !== '') {
+                    $pods[$name] = $pod;
+                }
+            }
+        } catch (Throwable $exception) {
+            Analog::log("Can't list pods: ".$exception->getMessage());
+            waitBeforeBootstrap("can't list the pods of the cluster", $hostname, $pipeline, $notification, $notified);
+            continue;
         }
 
-        $hosts = [];
+        $nodes = [];
         foreach ($pods as $name => $pod) {
             $subdomain = $pod['spec']['subdomain'] ?? null;
-            $hosts[]   = $ownSubdomain !== null && $subdomain !== null && $subdomain !== $ownSubdomain
-                ? $name.preg_replace('/^\.[^.]+/', '.'.$subdomain, $hostAppend)
-                : $name.$hostAppend;
+            // Orphaned pods can still use the old Service during the rolling migration.
+            $suffix = $ownSubdomain !== null && $subdomain !== null && $subdomain !== $ownSubdomain
+                ? preg_replace('/^\.[^.]+/', '.'.$subdomain, $hostAppend) : $hostAppend;
+            $nodes[] = $name.$suffix.':9312';
         }
-        $alive = findLiveNodes($hosts, $port, $pipeline);
+        $socketTimeout = ini_set('default_socket_timeout', '2');
+        try {
+            $alive = $manticoreJson->findAvailableNodes($nodes, $port, $pipeline, 1);
+        } finally {
+            ini_set('default_socket_timeout', $socketTimeout);
+        }
         Analog::log("Live cluster nodes: ".json_encode($alive));
         if ($alive !== []) {
-            $manticoreJson->setNodes($alive);
+            $manticoreJson->setClusterNodes($alive);
+            clearBootstrapWait();
 
             return;
         }
@@ -359,35 +337,14 @@ function refreshClusterNodes(
             $hostname, $pipeline, $notification, $notified);
     }
 
-    $manticoreJson->setNodes([]);
+    $manticoreJson->setClusterNodes([]);
+    clearBootstrapWait();
 }
 
-/** The pods that run searchd with this cluster, as host:port of the cluster node list */
-function findLiveNodes(array $hosts, $port, $pipeline): array
-{
-    // A peer that runs searchd answers at once; keep a dead one from costing 60 s per attempt
-    $socketTimeout = ini_set('default_socket_timeout', '2');
-    try {
-        $alive = [];
-        foreach ($hosts as $host) {
-            try {
-                $connection = new ManticoreStreamsConnector($host, $port, $pipeline, 1);
-                if ($connection->checkClusterName()) {
-                    $alive[] = $host.':9312';
-                }
-            } catch (RuntimeException $exception) {
-                Analog::log("Node $host is not available");
-            }
-        }
-    } finally {
-        ini_set('default_socket_timeout', $socketTimeout);
-    }
-
-    return $alive;
-}
 
 function waitBeforeBootstrap(string $reason, string $hostname, $pipeline, $notification, bool &$notified): void
 {
+    file_put_contents(BOOTSTRAP_WAIT, (string)getmypid());
     Analog::log("No live cluster node found, but $reason: don't start the cluster from local data, check again");
     if ( ! $notified) {
         $notification->sendMessage('Node '.$hostname.' of '.$pipeline.' waits: no live cluster node found, but '
@@ -395,6 +352,13 @@ function waitBeforeBootstrap(string $reason, string $hostname, $pipeline, $notif
         $notified = true;
     }
     sleep(5);
+}
+
+function clearBootstrapWait(): void
+{
+    if (is_file(BOOTSTRAP_WAIT) && file_get_contents(BOOTSTRAP_WAIT) === (string)getmypid()) {
+        unlink(BOOTSTRAP_WAIT);
+    }
 }
 
 if ( ! empty($telegramChatId) && ! empty($telegramToken)) {
@@ -405,7 +369,7 @@ if ( ! empty($telegramChatId) && ! empty($telegramToken)) {
 
 $api           = new StreamsApiClient();
 $resources     = new Resources($api, $labels, $notification);
-$manticoreJson = new StreamsClusterJson($clusterName, $notification);
+$manticoreJson = new ManticoreStreamsJson($clusterName, $notification);
 
 
 $replica  = $resources->getCurrentReplica();

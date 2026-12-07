@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "0c59dede2e3354ac5ce5241f75222cd7",
+    "content-hash": "0d15f20a15ceca2d30dce95507f41c43",
     "packages": [
         {
             "name": "analog/analog",
@@ -412,16 +412,16 @@
         },
         {
             "name": "manticoresoftware/manticoresearch-auto-replication",
-            "version": "2.1.3",
+            "version": "dev-fix/shared-replica-peer-probe",
             "source": {
                 "type": "git",
                 "url": "https://github.com/manticoresoftware/manticoresearch-auto-replication.git",
-                "reference": "f91f90f29c952fb8248e9e592e58981065863099"
+                "reference": "431ed0ea2d5797e03eb7ce623de30311366173b6"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/manticoresoftware/manticoresearch-auto-replication/zipball/f91f90f29c952fb8248e9e592e58981065863099",
-                "reference": "f91f90f29c952fb8248e9e592e58981065863099",
+                "url": "https://api.github.com/repos/manticoresoftware/manticoresearch-auto-replication/zipball/431ed0ea2d5797e03eb7ce623de30311366173b6",
+                "reference": "431ed0ea2d5797e03eb7ce623de30311366173b6",
                 "shasum": ""
             },
             "require": {
@@ -444,7 +444,6 @@
                     "Tests\\": "./tests/"
                 }
             },
-            "notification-url": "https://packagist.org/downloads/",
             "license": [
                 "Apache-2.0"
             ],
@@ -458,11 +457,10 @@
             ],
             "description": "Library for automation of replication of Manticore Search in Kubernetes. Used by Manticore Helm chart and other projects",
             "support": {
-                "issues": "https://github.com/manticoresoftware/manticoresearch-auto-replication/issues",
-                "source": "https://github.com/manticoresoftware/manticoresearch-auto-replication/tree/2.1.3"
+                "source": "https://github.com/manticoresoftware/manticoresearch-auto-replication/tree/fix/shared-replica-peer-probe",
+                "issues": "https://github.com/manticoresoftware/manticoresearch-auto-replication/issues"
             },
-            "time": "2026-05-15T08:40:31+00:00",
-            "published-time": "2026-05-15T08:41:43+00:00"
+            "time": "2026-12-07T13:59:23+00:00"
         },
         {
             "name": "monolog/monolog",
@@ -3874,6 +3872,7 @@
     "aliases": [],
     "minimum-stability": "stable",
     "stability-flags": {
+        "manticoresoftware/manticoresearch-auto-replication": 20,
         "roave/security-advisories": 20
     },
     "prefer-stable": false,

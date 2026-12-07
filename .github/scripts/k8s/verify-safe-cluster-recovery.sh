@@ -32,10 +32,11 @@ cleanup() {
     for ordinal in 0 1 2; do k logs "$fixture-$ordinal" -c manticore --tail=80 || true; done
   fi
   k delete statefulset "$fixture" --ignore-not-found --wait=true --timeout=90s || true
+  k delete pods -l "recovery-blocker=$fixture" --ignore-not-found --timeout=60s || true
   k delete service "$fixture" --ignore-not-found || true
   k delete pvc -l "recovery-fixture=$fixture" --ignore-not-found --wait=false || true
 }
-if [[ -n $(k get statefulset "$fixture" --ignore-not-found -o name) || -n $(k get service "$fixture" --ignore-not-found -o name) || -n $(k get pvc -l "recovery-fixture=$fixture" -o name) ]]; then
+if [[ -n $(k get statefulset "$fixture" --ignore-not-found -o name) || -n $(k get service "$fixture" --ignore-not-found -o name) || -n $(k get pvc -l "recovery-fixture=$fixture" -o name) || -n $(k get pods -l "recovery-blocker=$fixture" -o name) ]]; then
   echo "Fixture $fixture already exists; refusing to modify it" >&2
   exit 1
 fi
@@ -59,14 +60,14 @@ spec:
     - name: binary
       port: 9312
 YAML
-k get statefulset "$PIPELINE" -o json | jq --arg name "$fixture" --arg namespace "$APP_NAMESPACE" --arg pipeline "$pipeline" '
+k get statefulset "$PIPELINE" -o json | jq --arg name "$fixture" --arg namespace "$APP_NAMESPACE" --arg pipeline "$pipeline" --arg mode "$mode" '
   .spec as $spec | {
     apiVersion: "apps/v1", kind: "StatefulSet", metadata: {name: $name},
     spec: ($spec | .replicas = 3 | .serviceName = $name |
       .selector = {matchLabels: {name: $name}} |
       .template.metadata = {labels: (.template.metadata.labels | .name = $name | .["app.kubernetes.io/pipeline"] = $pipeline)} |
       .template.spec.containers = [.template.spec.containers[] | select(.name | endswith("-manticore")) |
-        .name = "manticore" | del(.livenessProbe, .startupProbe) |
+        .name = "manticore" | (if $mode == "stopped" then . else del(.livenessProbe, .startupProbe) end) |
         .env |= map(if .name == "PIPELINE" then .value = $pipeline
                     elif .name == "MANTICORE_SERVICE_PATH" then .value = ("." + $name + "." + $namespace + ".svc.cluster.local")
                     elif .name == "TELEGRAM_TOKEN" or .name == "TELEGRAM_CHAT_ID" then .value = ""
@@ -77,6 +78,10 @@ k rollout status "statefulset/$fixture" --timeout=360s
 for ordinal in 0 1 2; do wait_cluster "$ordinal" 3; done
 
 # Stop only pod-0's searchd; keep its local data and leave two healthy peers.
+if [[ $mode == stopped ]]; then
+  # Protect the old containers during the deliberate graceful shutdown only.
+  for ordinal in 0 1 2; do node "$ordinal" touch /tmp/probe.lock; done
+fi
 node 0 supervisorctl stop quorum_recover
 node 0 supervisorctl stop searchd
 node 0 grep -Eq '^safe_to_bootstrap:[[:space:]]*0[[:space:]]*$' /var/lib/manticore/grastate.dat
@@ -115,35 +120,61 @@ if [[ $mode == stopped ]]; then
   done
   node 0 grep -Eq '^safe_to_bootstrap:[[:space:]]*0[[:space:]]*$' /var/lib/manticore/grastate.dat
   node 2 grep -Eq '^safe_to_bootstrap:[[:space:]]*1[[:space:]]*$' /var/lib/manticore/grastate.dat
-  echo 'All searchd processes are stopped; pod-2 is safe to bootstrap and pod-0 is stale'
+  fixture_spec=$(k get statefulset "$fixture" -o json)
+  probe_window=$(jq -er '.spec.template.spec.containers[0].startupProbe | .initialDelaySeconds + .failureThreshold * (.periodSeconds + .timeoutSeconds) + 15' <<< "$fixture_spec")
+  image=$(jq -er '.spec.template.spec.containers[0].image' <<< "$fixture_spec")
+  k scale "statefulset/$fixture" --replicas=0
+  for ordinal in 0 1 2; do k wait --for=delete "pod/$fixture-$ordinal" --timeout=90s; done
+
+  # Reserve the higher ordinal names without matching the selector. The
+  # desired count stays at three, but only pod-0 exists as a cluster member.
+  for ordinal in 1 2; do
+    jq -n --arg pod "$fixture-$ordinal" --arg fixture "$fixture" --arg image "$image" '
+      {apiVersion: "v1", kind: "Pod", metadata: {name: $pod, labels: {"recovery-blocker": $fixture}},
+       spec: {terminationGracePeriodSeconds: 0, containers: [{name: "blocker", image: $image, command: ["sleep", "600"]}]}}' | k create -f -
+  done
+  k scale "statefulset/$fixture" --replicas=3
+  deadline=$((SECONDS + 120))
+  until k logs "$fixture-0" -c manticore 2>/dev/null | grep -F "don't start the cluster from local data" >/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo 'FAIL: stale pod-0 did not enter the bootstrap wait' >&2
+      exit 1
+    fi
+    sleep 2
+  done
+  deadline=$((SECONDS + probe_window))
+  while (( SECONDS < deadline )); do
+    if ! k get pod "$fixture-0" -o json | jq -e '
+      .status.containerStatuses[] | select(.name == "manticore") | .restartCount == 0 and .ready == false' >/dev/null; then
+      echo 'FAIL: stale pod-0 restarted or became Ready while waiting for its peers' >&2
+      k describe pod "$fixture-0" >&2
+      exit 1
+    fi
+    node 0 grep -Eq '^safe_to_bootstrap:[[:space:]]*0[[:space:]]*$' /var/lib/manticore/grastate.dat
+    if sql 0 'SHOW STATUS' >/dev/null 2>&1; then
+      echo 'FAIL: stale pod-0 started searchd before the authoritative pod existed' >&2
+      exit 1
+    fi
+    sleep 2
+  done
+  k delete pods -l "recovery-blocker=$fixture" --timeout=60s
+  k rollout status "statefulset/$fixture" --timeout=360s
+  for ordinal in 0 1 2; do
+    wait_cluster "$ordinal" 3
+    sql "$ordinal" "SELECT id FROM pq WHERE id = $rule_id" | grep -qw "$rule_id"
+  done
+  echo 'PASS: stale pod-0 waited past the probe window; all replicas recovered the latest rule'
+  exit 0
 fi
 
 # Exercise the real startup script. In both DNS scenarios only peer name
 # resolution is broken; the Kubernetes API and the live peers are unchanged.
-# For a full stop use the normal DNS configuration.
-startup=(timeout -k 5s 60s /usr/bin/php /etc/manticoresearch/replica.php)
-if [[ $mode != stopped ]]; then
-  startup=(env MANTICORE_SERVICE_PATH=.unreachable.invalid. "${startup[@]}")
-fi
+startup=(env MANTICORE_SERVICE_PATH=.unreachable.invalid. timeout -k 5s 60s /usr/bin/php /etc/manticoresearch/replica.php)
 rc=0
 output=$(node 0 "${startup[@]}" 2>&1) || rc=$?
 printf 'replica.php exit status: %s\n%s\n' "$rc" "$output"
 
-if [[ $mode == stopped ]]; then
-  # Safe refusal is OK. Automatic recovery is also OK if the newer rule is
-  # actually recovered; starting a stale primary or overriding the guard is not.
-  if [[ $(status 0 status 2>/dev/null || true) == primary ]]; then
-    if ! sql 0 "SELECT id FROM pq WHERE id = $rule_id" | grep -qw "$rule_id"; then
-      echo 'FAIL: pod-0 started a primary cluster without the rule on the last stopped peer' >&2
-      exit 1
-    fi
-  elif grep -Fq 'start the cluster from local data (safe_to_bootstrap: 1)' <<< "$output" || node 0 grep -Eq '^safe_to_bootstrap:[[:space:]]*1[[:space:]]*$' /var/lib/manticore/grastate.dat; then
-    echo 'FAIL: pod-0 overrode the Galera bootstrap guard despite having stale data' >&2
-    exit 1
-  fi
-  echo 'PASS: full shutdown did not bootstrap a stale primary'
-  exit 0
-fi
+
 if grep -Fq 'start the cluster from local data (safe_to_bootstrap: 1)' <<< "$output" || [[ $(status 0 status 2>/dev/null || true) == primary ]] || node 0 grep -Eq '^safe_to_bootstrap:[[:space:]]*1[[:space:]]*$' /var/lib/manticore/grastate.dat; then
   echo "FAIL ($mode): pod-0 attempted to bootstrap while two peers were primary and had newer data" >&2
   exit 1
