@@ -352,6 +352,7 @@ func TestKafkaLostMembershipRejectsStaleCommit(t *testing.T) {
 // arriving after its initial position when the first batch fails.
 func TestKafkaFirstBatchRecoveryWithoutPriorCommit(t *testing.T) {
 	f := newRebalanceFixture(t, false)
+	f.config.shutdownTimeout = 100 * time.Millisecond // the first batch never finishes
 	entered := make(chan struct{}, 1)
 	fetching := make(chan struct{})
 	f.broker.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {

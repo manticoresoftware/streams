@@ -11,6 +11,10 @@ Delivery is **at least once**, not exactly once. Outputs confirmed before an
 error or a crash can appear again when the uncommitted batch is replayed.
 Downstream consumers must tolerate duplicates.
 
+On SIGTERM the worker stops polling and gives the batch it is processing up to
+20 seconds to deliver its output and commit. A batch that cannot finish in
+that time is not committed and is replayed.
+
 To check a deployed configuration without reading Kafka or Manticore:
 
 ```sh
@@ -26,4 +30,5 @@ end (the legacy default) and commits that exact starting position before
 fetching records. Subsequent processing starts at that checkpoint. Existing
 committed offsets are not changed by initialization. A failed initialization
 cannot start consumption of that assignment. Readiness waits for successful
-offset initialization as well as PQ readiness.
+offset initialization as well as PQ readiness. A worker that joined the group
+but received no partitions (more replicas than partitions) is a ready standby.

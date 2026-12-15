@@ -265,6 +265,12 @@ func runWorker(ctx context.Context, c config, m *metrics) error {
 		kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(), kgo.RebalanceTimeout(5 * time.Minute),
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, p map[string][]int32) {
 			owned.replace(p)
+			// Called on every completed join, even with nothing assigned. No
+			// offsets are fetched then, so AdjustFetchOffsetsFn never runs.
+			if len(p) == 0 {
+				m.assignedNothing()
+				return
+			}
 			m.assigned(false)
 		}),
 		kgo.AdjustFetchOffsetsFn(func(session context.Context, offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
@@ -328,6 +334,26 @@ func kafkaPollCapacity(maxPollRecords, maxBatchSize, pending int) int {
 	return min(maxPollRecords, maxBatchSize-pending)
 }
 
+// drainContext lets a batch that has already started finish after ctx is
+// cancelled, for at most timeout. Otherwise every rollout or scale-down could
+// interrupt a batch between its output and its offset commit, and replay it.
+func drainContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	drain, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-drain.Done():
+		}
+	})
+	return drain, func() {
+		stop()
+		cancel()
+	}
+}
+
 func consumeBatches(ctx context.Context, c config, m *metrics, consumer *kgo.Client, owned *partitions, p *batchProcessor) error {
 	size := c.batchSize
 	var pending []*kgo.Record
@@ -360,12 +386,19 @@ func consumeBatches(ctx context.Context, c config, m *metrics, consumer *kgo.Cli
 				}
 			}
 			start := time.Now()
-			if err := deliverBatch(ctx, c, pending, p.process, func(ctx context.Context, records ...*kgo.Record) error {
+			batchCtx, release := drainContext(ctx, c.shutdownTimeout)
+			err := deliverBatch(batchCtx, c, pending, p.process, func(ctx context.Context, records ...*kgo.Record) error {
 				at := time.Now()
 				err := consumer.CommitRecords(ctx, records...)
 				m.observe("commit", time.Since(at))
 				return err
-			}); err != nil {
+			})
+			release()
+			if err != nil {
+				if ctx.Err() != nil {
+					// The caller reports only the shutdown cause.
+					slog.Warn("batch interrupted by shutdown; its input will be replayed", "input", len(pending), "error", err)
+				}
 				return err
 			}
 			slog.Debug("Kafka batch committed", "input", len(pending), "elapsed", time.Since(start))

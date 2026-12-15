@@ -29,6 +29,7 @@ type metrics struct {
 	instance                            string
 	firstAssignment, firstReady         sync.Once
 	hasAssignment                       atomic.Bool
+	idleMember                          atomic.Bool
 	assignmentEpoch                     atomic.Uint64
 	pqReady                             chan struct{}
 	registry                            *prometheus.Registry
@@ -97,7 +98,7 @@ func (m *metrics) handler() http.Handler {
 			return
 		}
 		if !m.isReady() {
-			http.Error(w, "waiting for Kafka assignment and Manticore", http.StatusServiceUnavailable)
+			http.Error(w, "waiting for Kafka group assignment and Manticore", http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -108,6 +109,7 @@ func (m *metrics) handler() http.Handler {
 func (m *metrics) assigned(assigned bool) {
 	m.mu.Lock()
 	m.hasAssignment.Store(assigned)
+	m.idleMember.Store(false)
 	m.assignmentEpoch.Add(1)
 	m.freshLag = false
 	m.haveLag = false
@@ -116,6 +118,18 @@ func (m *metrics) assigned(assigned bool) {
 		m.firstAssignment.Do(func() { slog.Info("Kafka partitions assigned after " + time.Since(m.start).String()) })
 		m.logFirstReady()
 	}
+}
+
+// assignedNothing records a completed group join that gave this member no
+// partitions, which is normal when there are more replicas than partitions.
+// It is a healthy standby: keeping it NotReady would stall StatefulSet
+// rollouts and make the scaler hold the replica count forever. It has no lag
+// of its own, so hasAssignment stays false and it sends no scaler reports.
+func (m *metrics) assignedNothing() {
+	m.assigned(false)
+	m.idleMember.Store(true)
+	slog.Info("Joined Kafka group without partitions; standing by")
+	m.logFirstReady()
 }
 
 func (m *metrics) markPQReady() {
@@ -134,7 +148,7 @@ func (m *metrics) waitForPQ(ctx context.Context) error {
 func (m *metrics) isReady() bool {
 	select {
 	case <-m.pqReady:
-		return m.hasAssignment.Load()
+		return m.hasAssignment.Load() || m.idleMember.Load()
 	default:
 		return false
 	}

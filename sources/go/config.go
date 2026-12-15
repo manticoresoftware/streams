@@ -42,7 +42,12 @@ type config struct {
 	maxThreads          int
 	queryTimeout        time.Duration
 	measureWindow       time.Duration
+	shutdownTimeout     time.Duration
 }
+
+// Kubernetes sends SIGKILL 30 seconds after SIGTERM by default. Leave time to
+// abandon a stuck batch and leave the consumer group before that.
+const defaultShutdownTimeout = 20 * time.Second
 
 func readConfig() (config, error) {
 	env := func(name, fallback string) string {
@@ -74,6 +79,8 @@ func readConfig() (config, error) {
 		queryTimeout:  time.Duration(number("MAX_MANTICORE_QUERY_TIMEOUT", 300, 1)) * time.Second,
 		measureWindow: time.Duration(number("PROCESSED_MEASURE_TIME", 10, 1)) * time.Second,
 		suspend:       os.Getenv("SUSPEND") == "1",
+
+		shutdownTimeout: defaultShutdownTimeout,
 	}
 	skip := env("SKIP_EXCEEDED_MESSAGES", "true")
 	c.skipExceeded = skip == "1" || strings.EqualFold(skip, "true")
