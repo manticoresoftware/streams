@@ -94,13 +94,14 @@ func TestScalerAndHealth(t *testing.T) {
 	if status("/ready") != 503 {
 		t.Fatal("revoked assignment must clear ready")
 	}
-	m.lag(context.Background(), 17, 4, 10)
+	m.assigned(true)
+	m.recordLag(m.assignmentEpoch.Load(), 17, 4)
 	m.updateScaler(context.Background())
 	m.updateScaler(context.Background())
 	if requests.Load() != 1 {
 		t.Fatal("stale lag triggered a second scaling decision")
 	}
-	if size := m.lag(context.Background(), 17, 5, 10); size != 12 {
+	if size := m.recordLag(m.assignmentEpoch.Load(), 17, 5); size != 12 {
 		t.Fatalf("returned batch size %d", size)
 	}
 	m.processed(context.Background(), 7, 2, 3, map[string]int{"123": 2}, time.Second)
@@ -123,7 +124,8 @@ func TestPHPScalerBatchSize(t *testing.T) {
 	} {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, tc.reply) }))
 		m := newMetrics(config{batchSize: 948, maxBatchSize: 5000, scalerHost: strings.TrimPrefix(ts.URL, "http://")}, time.Now())
-		m.lag(context.Background(), 42, 5, 948)
+		m.assigned(true)
+		m.recordLag(m.assignmentEpoch.Load(), 42, 5)
 		m.updateScaler(context.Background())
 		ts.Close()
 		if m.target != tc.want {

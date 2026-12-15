@@ -7,11 +7,9 @@ benchmark is not evidence that the worker is faster on this workload.
 
 ## Required before publication
 
-- Finish the upstream review of PR #22 (group-aware scaler) and PR #23
-  (cluster recovery). Both are separate open PRs as of this report.
-  Do not import the fork's registry changes or replace the production
-  release workflow with the fork's workflow.
-- Integrate the reviewed fixes, run full CI, including real Kafka and
+- Use master at fe9ffe6 as the Java baseline. It includes PR #23
+  (cluster recovery) and PR #22 (group-aware scaler).
+- Run full CI, including real Kafka and
   the exact Java output golden check, and manually publish the new PR
   head via the existing staging publication procedure.
 - Record the actual Java and Go SHAs, all image tags, Manticore version,

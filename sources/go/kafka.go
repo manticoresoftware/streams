@@ -338,10 +338,11 @@ func consumeBatches(ctx context.Context, c config, m *metrics, consumer *kgo.Cli
 	for ctx.Err() == nil {
 		now := time.Now()
 		if !now.Before(nextLag) {
+			epoch := m.assignmentEpoch.Load()
 			metricsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			lag, offset, err := consumerLag(metricsCtx, consumer, owned)
 			if err == nil {
-				if suggested := m.lag(metricsCtx, lag, offset, size); suggested > 0 {
+				if suggested := m.recordLag(epoch, lag, offset); suggested > 0 {
 					size = min(suggested, c.maxBatchSize)
 				}
 			} else if ctx.Err() == nil {

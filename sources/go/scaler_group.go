@@ -16,18 +16,25 @@ import (
 type scalerGroupState struct {
 	lag     int64
 	members int
+	stable  bool
 }
 
 type scalerPartition struct {
-	topic      string
-	partition  int32
+	topic     string
+	partition int32
 }
 
-// Return the member/partition assignment only for a stable, complete group.
+type scalerDescription struct {
+	members    int
+	assignment map[string]map[scalerPartition]bool
+}
+
+// Kafka can omit assignments during a rebalance. Preserve the member count
+// and report groupStable=0 so the scaler holds both replicas and batch size.
 // The caller compares before/after snapshots to avoid reporting a mixed
 // rebalance view. This is a best-effort observation, not an atomic broker
 // transaction; the scaler still guards rollout and replica membership.
-func describeScalerGroup(ctx context.Context, admin *kgo.Client, group string) (map[string]map[scalerPartition]bool, error) {
+func describeScalerGroup(ctx context.Context, admin *kgo.Client, group string) (*scalerDescription, error) {
 	req := kmsg.NewPtrDescribeGroupsRequest()
 	req.Groups = []string{group}
 	resp, err := req.RequestWith(ctx, admin)
@@ -42,7 +49,7 @@ func describeScalerGroup(ctx context.Context, admin *kgo.Client, group string) (
 		return nil, err
 	}
 	if g.State != "Stable" || len(g.Members) == 0 {
-		return nil, fmt.Errorf("consumer group is not stable")
+		return &scalerDescription{members: len(g.Members)}, nil
 	}
 	members := make(map[string]map[scalerPartition]bool, len(g.Members))
 	for _, member := range g.Members {
@@ -58,7 +65,7 @@ func describeScalerGroup(ctx context.Context, admin *kgo.Client, group string) (
 		}
 		members[member.MemberID] = ps
 	}
-	return members, nil
+	return &scalerDescription{members: len(g.Members), assignment: members}, nil
 }
 
 func readScalerGroupState(ctx context.Context, admin *kgo.Client, group string, topics []string) (scalerGroupState, error) {
@@ -125,17 +132,19 @@ func readScalerGroupState(ctx context.Context, admin *kgo.Client, group string, 
 	if len(seenTopics) != len(wanted) {
 		return state, fmt.Errorf("incomplete input topic metadata")
 	}
-	assigned := make(map[scalerPartition]bool)
-	for _, ps := range before {
-		for p := range ps {
-			if !partitions[p] || assigned[p] {
-				return state, fmt.Errorf("inconsistent consumer group assignment")
+	if before.assignment != nil {
+		assigned := make(map[scalerPartition]bool)
+		for _, ps := range before.assignment {
+			for p := range ps {
+				if !partitions[p] || assigned[p] {
+					return state, fmt.Errorf("inconsistent consumer group assignment")
+				}
+				assigned[p] = true
 			}
-			assigned[p] = true
 		}
-	}
-	if len(assigned) != len(partitions) {
-		return state, fmt.Errorf("incomplete consumer group assignment")
+		if len(assigned) != len(partitions) {
+			return state, fmt.Errorf("incomplete consumer group assignment")
+		}
 	}
 
 	fetch.Groups = append(fetch.Groups, fg)
@@ -156,7 +165,7 @@ func readScalerGroupState(ctx context.Context, admin *kgo.Client, group string, 
 				return state, err
 			}
 			key := scalerPartition{t.Topic, p.Partition}
-			if !partitions[key] || p.Offset < 0 {
+			if !partitions[key] || p.Offset < -1 {
 				return state, fmt.Errorf("missing or unexpected committed offset")
 			}
 			positions[key] = p.Offset
@@ -178,20 +187,25 @@ func readScalerGroupState(ctx context.Context, admin *kgo.Client, group string, 
 			}
 			key := scalerPartition{t.Topic, p.Partition}
 			pos, ok := positions[key]
-			if !ok || seen[key] || p.Offset < 0 || p.Offset < pos {
+			if !ok || seen[key] || p.Offset < 0 {
 				return scalerGroupState{}, fmt.Errorf("incomplete or unexpected end offset")
 			}
 			seen[key] = true
-			state.lag += max(int64(0), p.Offset-pos)
+			// Kafka uses -1 for a partition with no commit. Match the Java
+			// worker by skipping it and clamping negative lag per partition.
+			if pos >= 0 {
+				state.lag += max(int64(0), p.Offset-pos)
+			}
 		}
 	}
 	if len(seen) != len(partitions) {
 		return scalerGroupState{}, fmt.Errorf("incomplete end offsets")
 	}
 	after, err := describeScalerGroup(ctx, admin, group)
-	if err != nil || !reflect.DeepEqual(before, after) {
-		return scalerGroupState{}, fmt.Errorf("consumer group changed during scaling snapshot")
+	if err != nil {
+		return scalerGroupState{}, err
 	}
-	state.members = len(after)
+	state.members = after.members
+	state.stable = before.assignment != nil && reflect.DeepEqual(before, after)
 	return state, nil
 }

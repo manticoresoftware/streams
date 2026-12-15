@@ -106,13 +106,12 @@ func (m *metrics) handler() http.Handler {
 }
 
 func (m *metrics) assigned(assigned bool) {
+	m.mu.Lock()
 	m.hasAssignment.Store(assigned)
 	m.assignmentEpoch.Add(1)
-	if !assigned {
-		m.mu.Lock()
-		m.freshLag = false
-		m.mu.Unlock()
-	}
+	m.freshLag = false
+	m.haveLag = false
+	m.mu.Unlock()
 	if assigned {
 		m.firstAssignment.Do(func() { slog.Info("Kafka partitions assigned after " + time.Since(m.start).String()) })
 		m.logFirstReady()
@@ -179,9 +178,12 @@ func (m *metrics) trimWindow(now int64) {
 	}
 }
 
-func (m *metrics) lag(_ context.Context, lag, offset int64, _ int) int {
+func (m *metrics) recordLag(epoch uint64, lag, offset int64) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.hasAssignment.Load() || epoch != m.assignmentEpoch.Load() {
+		return 0
+	}
 	m.backlog = lag
 	m.haveLag = true
 	m.freshLag = true
@@ -204,26 +206,33 @@ func (m *metrics) updateScalerWithGroup(ctx context.Context, groupState func(con
 		return
 	}
 	m.freshLag = false
+	epoch := m.assignmentEpoch.Load()
 	v := url.Values{"label": {m.c.label}, "lag": {strconv.FormatInt(m.backlog, 10)},
 		"minThreads": {strconv.Itoa(m.c.minThreads)}, "maxThreads": {strconv.Itoa(m.c.maxThreads)},
 		"maxBatchSize": {strconv.Itoa(m.c.maxBatchSize)}, "batchSize": {strconv.Itoa(m.target)},
 		"lastQueryProcessingTime": {strconv.FormatFloat(m.lastBatch.Seconds(), 'f', 3, 64)}}
 	m.mu.Unlock()
 	// The group-wide snapshot is read on the metrics goroutine, not the
-	// Kafka polling/processing path. Omit it on an incomplete or unstable
+	// Kafka polling/processing path. Omit it on an incomplete
 	// snapshot; a group-aware scaler must then hold the replica count.
-	if groupState != nil && m.hasAssignment.Load() {
-		epoch := m.assignmentEpoch.Load()
-		groupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	if groupState != nil {
+		groupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		state, err := groupState(groupCtx)
 		cancel()
-		if err == nil && m.hasAssignment.Load() && epoch == m.assignmentEpoch.Load() {
+		if err == nil {
 			v.Set("groupLag", strconv.FormatInt(state.lag, 10))
 			v.Set("groupMembers", strconv.Itoa(state.members))
-			v.Set("groupStable", "1")
-		} else if err != nil {
+			v.Set("groupStable", "0")
+			if state.stable {
+				v.Set("groupStable", "1")
+			}
+		} else {
 			slog.Debug("Kafka group scaling snapshot unavailable", "error", err)
 		}
+	}
+	// The local lag belongs to the assignment sampled before the admin calls.
+	if epoch != m.assignmentEpoch.Load() {
+		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -248,6 +257,10 @@ func (m *metrics) updateScalerWithGroup(ctx context.Context, groupState func(con
 		target = int(min(size, float64(m.c.maxBatchSize)))
 	}
 	m.mu.Lock()
+	if epoch != m.assignmentEpoch.Load() {
+		m.mu.Unlock()
+		return
+	}
 	m.target = target
 	m.mu.Unlock()
 	m.batchSize.Set(float64(target))
