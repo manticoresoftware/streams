@@ -94,7 +94,7 @@ func (p *batchProcessor) percolate(ctx context.Context, docs []batchDocument) ([
 	if err != nil {
 		return nil, err
 	}
-	lower, err := lowerBatch(encoded)
+	lower, err := lowerPQBatch(encoded)
 	if err != nil {
 		return nil, err
 	}

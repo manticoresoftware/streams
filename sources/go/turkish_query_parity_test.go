@@ -18,6 +18,7 @@ func TestDottedIQueryPayloadParity(t *testing.T) {
 			ref := javaReference("pq", m.configJSON)
 			defer ref.close()
 			for _, input := range []string{
+				`{"title":"ÉCOLE МОСКВА Σ 😀","nested":{"İD":"A𐐀Z"}}`,
 				`{"title":"İSTANBUL","nested":{"text":"İ I i ı"}}`,
 				`{"title":"\u0130STANBUL","nested":{"text":"\u0130 I i \u0131"}}`,
 				`{"title":"I\u0307STANBUL","nested":{"text":"I\u0307 I i ı"}}`,
@@ -34,7 +35,7 @@ func TestDottedIQueryPayloadParity(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				goLower, err := lowerBatch(raw)
+				goLower, err := lowerPQBatch(raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -52,5 +53,13 @@ func TestDottedIQueryPayloadParity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPQUnicodeEscapesBeforeLowercase(t *testing.T) {
+	const raw = `[{"İD":"İSTANBUL I\u0307 МОСКВА 😀","ASCII":"ABC"}]`
+	const want = `[{"\u0130d":"\u0130stanbul i\u0307 \u041c\u041e\u0421\u041a\u0412\u0410 \ud83d\ude00","ascii":"abc"}]`
+	if got, err := lowerPQBatch(raw); err != nil || got != want {
+		t.Fatalf("PQ payload = %q, %v; want %q", got, err, want)
 	}
 }
